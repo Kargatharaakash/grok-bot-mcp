@@ -508,13 +508,91 @@ function discoverGateway() {
   return null;
 }
 
-async function callGateway(command, body = {}, gateway = null) {
-  const gw = gateway || discoverGateway();
+// Desktop 1.x no longer saves a gateway file. It asks the backend for it, so we do too.
+// The address and its keys stay in memory only and are fetched again when they expire.
+const CLIENT_VERSION = process.env.GROKBOT_CLIENT_VERSION || "1.17.0";
+let boxGateway = null;
+
+export function gatewayFromBox(b, now = Date.now()) {
+  if (!b?.gatewayUrl) return null;
+  const headers = {};
+  if (b.gatewayPortToken) headers["x-anyrun-port-token"] = b.gatewayPortToken;
+  else if (b.networkToken) headers["x-anyrun-network-token"] = b.networkToken;
+  let token = b.gatewayToken || "";
+  if (b.gatewayCredential && Number(b.gatewayCredentialExpiresAtMs) > 0) {
+    if (token) headers["x-sand-gateway-token"] = token;
+    headers["x-sand-gateway-credential"] = b.gatewayCredential;
+    token = b.gatewayCredential;
+  }
+  const refreshMs = Math.max(30, Number(b.credentialsRefreshAfterSeconds) || 300) * 1e3;
+  return { baseUrl: String(b.gatewayUrl).replace(/\/$/, ""), token, headers, staleAt: now + refreshMs };
+}
+
+async function freshToken() {
+  const acct = getAccount();
+  if (!acct) return getToken();
+  const exp = jwtInfo(acct.accessToken).exp;
+  if (exp && exp * 1e3 - Date.now() < 5 * 60 * 1e3 && acct.refreshToken) {
+    const t = await refreshAuthToken(acct.refreshToken);
+    const s = loadStore();
+    Object.assign(s[acct.name], t);
+    saveStore(s);
+    return extractJwt(t.accessToken);
+  }
+  return extractJwt(acct.accessToken);
+}
+
+// Same sign-in and headers for every call to Grok's own service.
+async function callBackend(method, body, timeoutMs = 60000) {
+  const r = await fetch(`${BACKEND}/aiserver.v1.${method}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "connect-protocol-version": "1",
+      Authorization: `Bearer ${await freshToken()}`,
+      "x-cursor-checksum": checksum(machineId()),
+      "x-cursor-client-type": "sand",
+      "x-cursor-client-version": CLIENT_VERSION,
+      "x-sand-box-namespace": "prod",
+      "x-ghost-mode": "true",
+      "x-request-id": randomUUID()
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!r.ok) throw new Error(`${method}: ${r.status} ${(await r.text().catch(() => "")).slice(0, 300)}`);
+  return r.json();
+}
+
+// Newer bots run on Grok's servers. The bot computer refuses their messages, so send those to the service.
+async function sendToBot(agentId, text) {
+  const messageId = randomUUID();
+  try {
+    return await callGateway("sendPrompt", { agentId, prompt: text, clientNonce: messageId });
+  } catch (e) {
+    if (!String(e.message).includes("send/agent-unavailable")) throw e;
+  }
+  const res = await callBackend("GrokBotService/SendGrokBotUserMessage", { agentId, messageId, text, sentAtMs: String(Date.now()) });
+  if (res.refusal) throw new Error(`Grok refused the message: ${res.refusal.failureCode || ""} ${res.refusal.message || ""}`);
+  return { accepted: true, delivery: res.delivery, messageId };
+}
+
+async function ensureBoxGateway(force = false) {
+  if (!force && boxGateway && Date.now() < boxGateway.staleAt) return boxGateway;
+  const gw = gatewayFromBox(await callBackend("SandBoxService/EnsureSandBox", { wake: true, supportsScreenSockets: true }));
+  if (!gw) throw new Error("Grok's service gave no address for the bot computer. Open Grok Bot once and try again.");
+  return (boxGateway = gw);
+}
+
+async function callGateway(command, body = {}, gateway = null, retried = false) {
+  const fixed = gateway || discoverGateway();
+  const gw = fixed || await ensureBoxGateway(retried);
   if (!gw) throw new Error(`Grok Bot gateway not configured. ${GATEWAY_SETUP_HINT}`);
   const { url, headers } = buildGatewayRequest(gw, command);
   const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
   if (!r.ok) {
-    const t = await r.text().catch(() => "");
+    const t = (await r.text().catch(() => "")).slice(0, 500);
+    if (!fixed && !retried && r.status === 401) return callGateway(command, body, null, true);
     throw new Error(`${command}: ${r.status} ${t}`);
   }
   return r.json();
@@ -618,7 +696,7 @@ const TOOLS = [
   },
   {
     name: "send_message",
-    description: "Send a message or user prompt to a Grok Bot agent and receive its response.",
+    description: "Send a message to a Grok Bot agent. It only queues the message: read the reply with get_transcript.",
     inputSchema: {
       type: "object",
       properties: {
@@ -695,22 +773,22 @@ async function handleTool(name, args) {
     }
 
     case "create_bot": {
-      const result = await callGateway("createAgent", { name: args.name, description: args.description || "", origin: "mcp" });
+      const result = await callGateway("createAgent", { name: args.name, description: args.description || "" });
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
     case "delete_bot": {
-      const result = await callGateway("deleteAgent", { id: args.agentId });
+      const result = await callGateway("deleteAgents", { ids: [args.agentId] });
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
     case "send_message": {
-      const result = await callGateway("sendMessage", { id: args.agentId, message: args.message });
+      const result = await sendToBot(args.agentId, args.message);
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
     case "get_transcript": {
-      const result = await callGateway("getTranscript", { id: args.agentId, limit: args.limit || 50 });
+      const result = await callGateway("getAgentTranscriptTail", { id: args.agentId, limit: args.limit || 50 });
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
