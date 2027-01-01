@@ -584,15 +584,26 @@ async function ensureBoxGateway(force = false) {
   return (boxGateway = gw);
 }
 
-async function callGateway(command, body = {}, gateway = null, retried = false) {
+// The bot computer answers 417 when it is asleep. Asking for its address again wakes it, so wait and retry.
+const WAKE_WAITS_MS = [1000, 4000, 10000];
+
+export async function callGateway(command, body = {}, gateway = null, retried = false, wakes = 0) {
   const fixed = gateway || discoverGateway();
-  const gw = fixed || await ensureBoxGateway(retried);
+  const gw = fixed || await ensureBoxGateway(retried || wakes > 0);
   if (!gw) throw new Error(`Grok Bot gateway not configured. ${GATEWAY_SETUP_HINT}`);
   const { url, headers } = buildGatewayRequest(gw, command);
   const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
   if (!r.ok) {
     const t = (await r.text().catch(() => "")).slice(0, 500);
-    if (!fixed && !retried && r.status === 401) return callGateway(command, body, null, true);
+    if (!fixed && !retried && r.status === 401) return callGateway(command, body, null, true, wakes);
+    if (!fixed && r.status === 417) {
+      if (wakes < WAKE_WAITS_MS.length) {
+        await ensureBoxGateway(true);
+        await new Promise((done) => setTimeout(done, WAKE_WAITS_MS[wakes]));
+        return callGateway(command, body, null, retried, wakes + 1);
+      }
+      throw new Error(`${command}: 417. The bot computer is asleep and did not wake up. Open Grok Bot once and try again.`);
+    }
     throw new Error(`${command}: ${r.status} ${t}`);
   }
   return r.json();
